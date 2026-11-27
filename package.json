@@ -1,0 +1,30 @@
+{
+  "name": "magpie-agentrouter",
+  "version": "0.2.0",
+  "description": "AgentRouter provider plugin for magpie. API key only. Responses as Codex, Anthropic messages as Claude Code.",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "README.md", "LICENSE"],
+  "keywords": ["opencode", "opencode-plugin", "magpie", "agentrouter", "auth", "provider"],
+  "license": "MIT",
+  "author": "Aaron (https://github.com/27Aaron)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/27Aaron/magpie-agentrouter.git"
+  },
+  "homepage": "https://github.com/27Aaron/magpie-agentrouter#readme",
+  "bugs": {
+    "url": "https://github.com/27Aaron/magpie-agentrouter/issues"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "magpie": {
+    "name": "AgentRouter",
+    "summary": {
+      "en": "AgentRouter API key. Responses uses a Codex client header, Anthropic uses Claude Code.",
+      "zh": "使用 AgentRouter API Key。Responses 按 Codex、Anthropic 按 Claude Code 标识。"
+    },
+    "maxConcurrency": 2
+  }
+}
