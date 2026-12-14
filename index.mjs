@@ -6,7 +6,25 @@
 //   codex_cli_rs/0.101.0 on /v1/responses, and claude-cli/2.1.0 on /v1/messages.
 //   GET /v1/dashboard/billing/usage answers an API key with total_usage in cents.
 //   hard_limit_usd of 100000000 is New API's unlimited sentinel, not a balance.
-//   GET /api/user/checkin and /api/user/self reject an sk- key (access token required).
+//   /api/user/* answers 401 to an sk- key: those routes take the site session.
+//
+// Verified against the site's own front end (its bundle) and its unauthenticated
+// replies:
+//   POST /api/user/login {username, password} sets the session cookie and
+//   answers data.id and data.checked_in. That login is the daily check-in: the
+//   site grants the day's credit at sign-in and has no check-in route, so
+//   /api/user/checkin falls through to the admin route /api/user/:id.
+//   GET /api/user/self takes Cookie + New-Api-User and answers the account's quota.
+//   GET /api/token/?p=1&size=N lists the model keys; POST /api/token/ makes one.
+//   GET /api/user/token resets the account's system access token: never called.
+//   A request the WAF challenges gets an HTML page, as HTTP 200.
+//
+// Against magpie's host (yetone/magpie, internal/plugin/host.js):
+//   A prompt's when asks for its value only with op "eq"; without one it
+//   asks of every answer but that value.
+//   usage says what a read means for the sign-in by answering signIn: the
+//   host keeps only the message of a usage that throws.
+//   checkin may throw or answer it, and captcha stands for the day.
 //
 // Only AgentRouterPlugin is a plugin. Helpers live on _internal because
 // magpie calls every function this module exports.
@@ -17,6 +35,56 @@ const ORIGIN = "https://agentrouter.org"
 
 // New API writes this exact number when a token has no quota cap.
 const UNLIMITED_USD = 100000000
+
+// Quota units per dollar, New API's default. /api/status says the site's own.
+const QUOTA_PER_UNIT = 500000
+const ACCOUNT_TIMEOUT_MS = 20_000
+
+// The model key this plugin makes for an account is its own, named, so the
+// user can tell it from the keys they made by hand and revoke it alone.
+const TOKEN_NAME = "magpie"
+// How much of the account's key list is read before one is made for it.
+const TOKEN_PAGE_SIZE = 100
+const TOKEN_PAGES = 10
+const TOKEN_BODY = {
+  name: TOKEN_NAME,
+  expired_time: -1,
+  unlimited_quota: true,
+  remain_quota: 0,
+  model_limits_enabled: false,
+  model_limits: "",
+  allow_ips: "",
+}
+
+const SITE_AGENT = "magpie-agentrouter/0.3.0 (+https://github.com/27Aaron/magpie-agentrouter)"
+
+// What a challenged request gets back: an HTML page, often as HTTP 200.
+const WAF_PAGE = /aliyun|acw_sc|awsc|nocaptcha|slide|captcha|滑动验证|人机验证/i
+const TURNSTILE = /turnstile|captcha|验证码|人机验证/i
+// The site answers a login it is throttling like one whose password is wrong:
+// HTTP 200, success false. Only the words tell them apart.
+const THROTTLING = /\brate\b|too many|频繁|次数过多|限流/i
+
+// Why a request to the site's own API did not answer. Each is the account's
+// to fix, the site's moment, or a challenge left to the user: the callers
+// sort them, and never quote the site's own words, which may echo a secret.
+const WHY = {
+  refused: "站点拒绝了账号或密码：密码有误，或账号被封禁",
+  identity: "这组账号密码登录的不是登录时保存的那个账号",
+  verification: "站点要求二次验证，插件不会代为完成",
+  captcha: "站点要求人机验证，插件不绕过",
+  html: "站点返回了网页，而不是接口数据",
+  invalid: "站点返回的内容无法确认",
+  denied: "站点没有接受这次请求",
+  rejected: "站点没有认可登录会话",
+  rate: "站点限制了请求频率",
+  upstream: "站点暂时不可用",
+  network: "网络请求失败",
+  timeout: "请求超时",
+  cancelled: "操作已取消",
+  missing: `账号下没有找到名为 ${TOKEN_NAME} 的可用令牌`,
+}
+const why = (code) => WHY[code] || "站点响应异常"
 
 const CLIENTS = {
   codex: { "user-agent": "codex_cli_rs/0.101.0" },
@@ -203,23 +271,6 @@ function billingReport(usageBody, subscriptionBody) {
   }
 }
 
-function checkinResult(status, body) {
-  const data = body?.data
-  if (body?.success === true && data && typeof data.checked_in === "boolean") {
-    return data.checked_in
-      ? { outcome: "claimed", message: "AgentRouter：签到成功，新增额度已到账" }
-      : { outcome: "done", message: "AgentRouter：今日额度已经发过" }
-  }
-  const message = messageOf(body)
-  if (/access token|无权进行此操作/.test(message) || status === 401 || status === 403) {
-    return {
-      outcome: "ineligible",
-      message: "AgentRouter：模型 API Key 不能签到。每日额度记在站点登录上，/api/user/checkin 不接受 sk-。",
-    }
-  }
-  return { outcome: "failed", message: `AgentRouter：签到失败（${message || status || "无响应"}）` }
-}
-
 function refusalNote() {
   return "AgentRouter 拒绝了这段请求内容：被拒的是文字本身，不是密钥或服务状态。等待或原样重发都不会通过，请改写被拒的部分。"
 }
@@ -274,9 +325,380 @@ async function signedGet(url, key) {
   return { response, body }
 }
 
-async function usageOf(getAuth) {
+// ---- site account ----------------------------------------------------------
+
+// A sign-in's answers sit under metadata (magpie) or on the record itself
+// (OpenCode).
+function field(auth, name) {
+  const flat = auth?.[name]
+  if (typeof flat === "string" && flat.trim()) return flat
+  const nested = auth?.metadata?.[name]
+  return typeof nested === "string" ? nested : ""
+}
+
+// The account behind a sign-in, when it has one: null for an API key alone.
+function accountOf(auth) {
+  const username = field(auth, "username").trim()
+  const password = field(auth, "password")
+  if (!username || !password) return null
+  return { username, password, userId: field(auth, "userId").trim() }
+}
+
+function withTimeout(signal, ms) {
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal || typeof AbortSignal.any !== "function") return timeout
+  return AbortSignal.any([signal, timeout])
+}
+
+function cookieOf(headers) {
+  const raw = typeof headers?.getSetCookie === "function" ? headers.getSetCookie() : headers?.get("set-cookie")
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : []
+  const pairs = []
+  for (const line of list) {
+    for (const part of String(line).split(/,(?=\s*[^;,\s]+=)/)) {
+      const pair = part.split(";", 1)[0].trim()
+      if (pair && !pairs.includes(pair)) pairs.push(pair)
+    }
+  }
+  return pairs.join("; ")
+}
+
+// One request to the site's own API. Answers { ok, data, cookie } or
+// { ok: false, why }.
+// A redirect is an error, not followed: a 307 would carry the password on to
+// wherever it points.
+async function siteRequest(url, { method = "GET", body, cookie, userId, signal } = {}) {
+  const headers = { "user-agent": SITE_AGENT, accept: "application/json" }
+  if (body !== undefined) headers["content-type"] = "application/json"
+  if (cookie) headers.cookie = cookie
+  if (userId) headers["new-api-user"] = userId
+  let response
+  let text
+  try {
+    response = await fetch(url, { method, headers, body, redirect: "error", signal: withTimeout(signal, ACCOUNT_TIMEOUT_MS) })
+    text = await response.text()
+  } catch (error) {
+    // AbortSignal.timeout refuses fetch with a TimeoutError, a caller's own
+    // signal with whatever it was aborted with.
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError"
+    return { ok: false, why: signal?.aborted ? "cancelled" : timedOut ? "timeout" : "network" }
+  }
+  let json = null
+  try {
+    json = JSON.parse(text)
+  } catch {}
+  if (!json || typeof json !== "object") {
+    if (/^\s*</.test(text)) return { ok: false, why: WAF_PAGE.test(text) ? "captcha" : "html", status: response.status }
+    return { ok: false, why: "invalid", status: response.status }
+  }
+  if (response.status === 429) return { ok: false, why: "rate", status: 429 }
+  if (response.status >= 500) return { ok: false, why: "upstream", status: response.status }
+  if (json.success !== true) {
+    const said = messageOf(json)
+    if (TURNSTILE.test(said)) return { ok: false, why: "captcha", status: response.status }
+    const reason = response.status === 401 || response.status === 403 ? "rejected" : "denied"
+    // said is for the callers to sort by, and never leaves this module: the
+    // site's words may hold what was sent to it.
+    return { ok: false, why: reason, status: response.status, said }
+  }
+  if (!response.ok) return { ok: false, why: "upstream", status: response.status }
+  return { ok: true, data: json.data ?? null, cookie: cookieOf(response.headers) }
+}
+
+function siteId(data) {
+  return /^[1-9][0-9]*$/.test(String(data?.id ?? "")) ? String(data.id) : ""
+}
+
+// The session of the last login, in memory only. It is what reads the
+// balance, so a usage read is no login (and so no check-in) of its own: the
+// site limits logins, upstream to 20 in 20 minutes.
+let session = null
+let quotaPerUnit = 0
+
+function forgetSession(username) {
+  if (session?.username === username) session = null
+}
+
+// The login is the check-in, so it is a fresh one every time it is made: a
+// session kept from an earlier login reads the balance but grants nothing.
+async function siteLogin(account, signal) {
+  const result = await siteRequest(`${ORIGIN}/api/user/login?turnstile=`, {
+    method: "POST",
+    body: JSON.stringify({ username: account.username, password: account.password }),
+    signal,
+  })
+  if (!result.ok) {
+    // A request the login route won't take is the credentials': the password
+    // was sent, and the site answered with something else than the account.
+    const failed = result.why === "denied" ? { ok: false, why: THROTTLING.test(result.said) ? "rate" : "refused" } : result
+    // A session still held for an account whose password was just refused
+    // would read a clean balance next, and that read un-marks the sign-in.
+    if (failed.why === "refused" || failed.why === "identity") forgetSession(account.username)
+    return failed
+  }
+  const data = result.data
+  const id = siteId(data)
+  if (!id) return { ok: false, why: data?.require_2fa === true ? "verification" : "invalid" }
+  if (account.userId && account.userId !== id) {
+    forgetSession(account.username)
+    return { ok: false, why: "identity" }
+  }
+  if (!result.cookie) return { ok: false, why: "invalid" }
+  return {
+    ok: true,
+    session: { username: account.username, userId: id, cookie: result.cookie },
+    checkedIn: typeof data.checked_in === "boolean" ? data.checked_in : null,
+  }
+}
+
+async function readQuotaPerUnit(signal) {
+  const status = await siteRequest(`${ORIGIN}/api/status`, { signal })
+  const rate = Number(status.data?.quota_per_unit)
+  return status.ok && Number.isFinite(rate) && rate > 0 ? rate : 0
+}
+
+// The account's own record, from /api/user/self.
+async function readAccount(account, signal, again = true) {
+  if (!session || session.username !== account.username) {
+    const login = await siteLogin(account, signal)
+    if (!login.ok) return login
+    session = login.session
+  }
+  const self = await siteRequest(`${ORIGIN}/api/user/self`, { cookie: session.cookie, userId: session.userId, signal })
+  if (self.ok) {
+    // A reply without the account's id says nothing about the session.
+    const id = siteId(self.data)
+    if (!id) return { ok: false, why: "invalid" }
+    if (id === session.userId) {
+      if (!quotaPerUnit) quotaPerUnit = await readQuotaPerUnit(signal)
+      return self
+    }
+    // Another account answered: this is not the session that was made.
+    forgetSession(account.username)
+    return { ok: false, why: "identity" }
+  }
+  // Only a session the site disowned is dropped and made again, once: one it
+  // could not answer for (the site's moment) may still be good, and a login
+  // is not free.
+  if (self.why !== "rejected" || !again) return self
+  forgetSession(account.username)
+  return readAccount(account, signal, false)
+}
+
+// quota is what is left and used_quota what was spent, both in quota units.
+// Only /api/user/self is read for them: the login reply carries the same
+// fields as zeros.
+function accountReport(data, rate) {
+  const number = (value) => (typeof value === "number" || (typeof value === "string" && value.trim() !== "") ? Number(value) : NaN)
+  const quota = number(data?.quota)
+  const used = number(data?.used_quota)
+  if (!Number.isFinite(quota) || !Number.isFinite(used) || quota < 0 || used < 0) return null
+  const unit = rate > 0 ? rate : QUOTA_PER_UNIT
+  const left = quota / unit
+  const spent = used / unit
+  const total = left + spent
+  const usedPct = total > 0 ? (spent / total) * 100 : 0
+  const name = typeof data?.username === "string" && data.username ? data.username : String(data?.display_name ?? "")
+  return {
+    plan: "站点账号",
+    ...(name ? { user: name } : {}),
+    balance: `$${left.toFixed(2)}`,
+    windows: [
+      {
+        name: "Balance",
+        used: Math.round(usedPct * 10) / 10,
+        remaining: Math.round((100 - usedPct) * 10) / 10,
+        amount: round4(left),
+        limit: round4(total),
+        unit: "usd",
+        display: `剩余 $${left.toFixed(4)} / 累计获得 $${total.toFixed(4)}`,
+      },
+    ],
+  }
+}
+
+// The list carries each key whole, and without the sk- the site shows it with.
+// A key with a mask in it is not one to use.
+function tokenKey(token) {
+  const raw = typeof token?.key === "string" ? token.key.trim() : ""
+  if (raw.length < 16 || /[*…]/.test(raw)) return ""
+  return raw.startsWith("sk-") ? raw : `sk-${raw}`
+}
+
+function magpieToken(items, now = Math.floor(Date.now() / 1000)) {
+  const mine = items.filter((item) => {
+    if (!item || typeof item !== "object" || Number(item.status) !== 1) return false
+    if (String(item.name ?? "").trim() !== TOKEN_NAME) return false
+    const expires = Number(item.expired_time)
+    return expires === -1 || expires === 0 || expires > now
+  })
+  mine.sort((a, b) => Number(b.id) - Number(a.id))
+  return mine[0] ?? null
+}
+
+// The account's model key: the one named for this plugin, made if the account
+// has none. The list is read whole first, and nothing is made unless it was:
+// a key on a later page would leave the account two, and a list that failed
+// says nothing about what the account has.
+async function modelKey(cookie, userId, signal) {
+  const items = []
+  for (let page = 1; page <= TOKEN_PAGES; page++) {
+    const result = await siteRequest(`${ORIGIN}/api/token/?p=${page}&size=${TOKEN_PAGE_SIZE}`, { cookie, userId, signal })
+    if (!result.ok) return result
+    const rows = Array.isArray(result.data) ? result.data : result.data?.items
+    if (!Array.isArray(rows)) return { ok: false, why: "invalid" }
+    items.push(...rows)
+    const total = Array.isArray(result.data) ? items.length : Number(result.data?.total)
+    if (rows.length === 0 || !Number.isFinite(total) || items.length >= total) break
+  }
+  let token = magpieToken(items)
+  if (!token) {
+    const made = await siteRequest(`${ORIGIN}/api/token/`, {
+      method: "POST",
+      body: JSON.stringify(TOKEN_BODY),
+      cookie,
+      userId,
+      signal,
+    })
+    if (!made.ok) return made
+    const after = await siteRequest(`${ORIGIN}/api/token/?p=1&size=${TOKEN_PAGE_SIZE}`, { cookie, userId, signal })
+    if (!after.ok) return after
+    const rows = Array.isArray(after.data) ? after.data : after.data?.items
+    token = Array.isArray(rows) ? magpieToken(rows) : null
+  }
+  const key = tokenKey(token)
+  return key ? { ok: true, key } : { ok: false, why: "missing" }
+}
+
+// Only the gateway's own refusal of the key counts here. A list it cannot
+// fetch says nothing about the key, and the API Key method verifies nothing.
+async function keyRefused(key, signal) {
+  try {
+    const response = await fetch(`${BASE}/models`, {
+      headers: applyHeaders(undefined, key, "codex"),
+      redirect: "error",
+      signal: withTimeout(signal, ACCOUNT_TIMEOUT_MS),
+    })
+    return authFailure(response.status, await readJson(response))?.signIn === "expired"
+  } catch {
+    return false
+  }
+}
+
+const ACCOUNT_PROMPTS = [
+  {
+    type: "text",
+    key: "username",
+    message: "AgentRouter 账号（邮箱或用户名）",
+    placeholder: "name@example.com",
+    validate: (value) => (typeof value === "string" && value.trim() && value.length <= 255 ? undefined : "请输入 AgentRouter 账号"),
+  },
+  {
+    type: "password",
+    key: "password",
+    message: "AgentRouter 密码（用于登录签到）",
+    validate: (value) => (typeof value === "string" && value ? undefined : "请输入 AgentRouter 密码"),
+  },
+  {
+    type: "select",
+    key: "keyMode",
+    message: "模型 API Key 从哪里来",
+    options: [
+      { value: "auto", label: `自动获取：用账号下名为 ${TOKEN_NAME} 的令牌，没有就创建一个` },
+      { value: "manual", label: "手动填写：粘贴站点「令牌」页的 API Key" },
+    ],
+  },
+  {
+    type: "password",
+    key: "apiKey",
+    // op "eq", or magpie reads a when as "when it is anything else".
+    when: { key: "keyMode", value: "manual", op: "eq" },
+    message: "API Key",
+    placeholder: "sk-…",
+    validate: (value) => (typeof value === "string" && value.trim() ? undefined : "请输入 API Key，或改选自动获取"),
+  },
+]
+
+// Whether magpie asks a prompt for the answers so far, as its own applies
+// reads a when: with op "eq" when the answer is the value, else when it is not.
+function applies(prompt, inputs) {
+  if (!prompt.when) return true
+  const value = inputs?.[prompt.when.key]
+  if (value === undefined) return false
+  const eq = value === prompt.when.value
+  return prompt.when.op === "eq" ? eq : !eq
+}
+
+// magpie keeps what this returns and nothing else that was typed, so the
+// account goes in metadata: check-in and balance sign in with it again.
+// A failure says why under both names: magpie reads error.
+const signInFailed = (error) => ({ type: "failed", error, message: error })
+
+async function authorizeAccount(inputs, { signal } = {}) {
+  for (const prompt of ACCOUNT_PROMPTS) {
+    const error = applies(prompt, inputs) ? prompt.validate?.(inputs?.[prompt.key]) : undefined
+    if (error) return signInFailed(`AgentRouter：${error}`)
+  }
+  // Only a said "auto" makes a key on the account: an answer that isn't one
+  // of the two is no choice, whatever asked it.
+  const mode = inputs.keyMode
+  if (mode !== "auto" && mode !== "manual") return signInFailed("AgentRouter：请选择 API Key 是自动获取，还是手动填写")
+  const account = { username: inputs.username.trim(), password: inputs.password }
+  const login = await siteLogin(account, signal)
+  if (!login.ok) return signInFailed(`AgentRouter：登录失败（${why(login.why)}）`)
+  // The session this made is kept: a balance read follows a sign-in, and
+  // that read need not be a second login.
+  session = login.session
+  let key = mode === "manual" ? inputs.apiKey.trim() : ""
+  if (!key) {
+    const found = await modelKey(login.session.cookie, login.session.userId, signal)
+    if (!found.ok) {
+      return signInFailed(`AgentRouter：没有拿到 API Key（${why(found.why)}）。可重新登录并改选手动填写`)
+    }
+    key = found.key
+  }
+  if (await keyRefused(key, signal)) return signInFailed("AgentRouter：站点拒绝了这把 API Key，请核对后重试")
+  return {
+    type: "success",
+    key,
+    metadata: { username: account.username, password: account.password, userId: login.session.userId },
+  }
+}
+
+function checkinResult(login) {
+  if (login.ok) {
+    if (login.checkedIn === true) return { outcome: "claimed", message: "AgentRouter：签到成功，新增额度已到账" }
+    if (login.checkedIn === false) return { outcome: "done", message: "AgentRouter：今天已经签到过了" }
+    return { outcome: "failed", message: "AgentRouter：已登录，但站点没有返回签到标记，无法确认额度发放" }
+  }
+  if (login.why === "captcha") {
+    return {
+      outcome: "captcha",
+      message: "AgentRouter：站点要求人机验证，插件不绕过。先在浏览器打开 agentrouter.org 通过验证，再点「立即签到」",
+    }
+  }
+  if (login.why === "verification") return { outcome: "ineligible", message: `AgentRouter：无法签到（${why(login.why)}）` }
+  if (login.why === "refused" || login.why === "identity") {
+    return { outcome: "ineligible", message: `AgentRouter：无法签到（${why(login.why)}）。请核对后重新登录`, signIn: "expired" }
+  }
+  // The site's or the network's moment: magpie asks again later that day.
+  // Nothing is said of the sign-in, which this did not get far enough to know.
+  return { outcome: "failed", message: `AgentRouter：签到没有完成（${why(login.why)}），稍后会再试` }
+}
+
+// A usage read says what it means for the sign-in by answering it: the host
+// reads signIn off what usage answers, and keeps only the message of a usage
+// that throws. A failure that never reached the account says nothing: a said
+// "kept" there would un-mark a sign-in the site has refused.
+function usageFailure(error, signIn) {
+  return { error, windows: [], ...(signIn ? { signIn } : {}) }
+}
+
+async function usageOf(getAuth, _provider, options = {}) {
   const auth = await getAuth()
   const key = auth?.type === "api" && typeof auth.key === "string" ? auth.key : ""
+  const account = accountOf(auth)
+  if (account) return accountUsage(account, options?.signal)
   if (!key) return { windows: [] }
   try {
     const [usage, subscription] = await Promise.all([
@@ -284,26 +706,46 @@ async function usageOf(getAuth) {
       signedGet(`${BASE}/dashboard/billing/subscription`, key),
     ])
     const failure = authFailure(usage.response.status, usage.body)
-    if (failure) throw failure
+    if (failure) return usageFailure(failure.message, failure.signIn)
     const report = billingReport(usage.body, subscription.response.ok ? subscription.body : null)
-    if (!report) return { error: "AgentRouter：用量接口没有返回 total_usage", windows: [] }
+    if (!report) return usageFailure("AgentRouter：用量接口没有返回 total_usage")
     return report
   } catch (error) {
-    if (error?.signIn) throw error
-    return { error: `AgentRouter：无法读取用量（${error?.message || error}）`, windows: [] }
+    return usageFailure(`AgentRouter：无法读取用量（${error?.message || error}）`)
   }
 }
 
-async function checkinOf(getAuth) {
-  const auth = await getAuth()
-  const key = auth?.type === "api" && typeof auth.key === "string" ? auth.key : ""
-  if (!key) return { outcome: "failed", message: "AgentRouter：尚未登录" }
-  try {
-    const { response, body } = await signedGet(`${ORIGIN}/api/user/checkin`, key)
-    return checkinResult(response.status, body)
-  } catch (error) {
-    return { outcome: "failed", message: `AgentRouter：签到请求失败（${error?.message || error}）` }
+// An account reads its own balance, which a key's spend cannot say: an
+// uncapped key answers that it has no limit.
+async function accountUsage(account, signal) {
+  const read = await readAccount(account, signal)
+  if (!read.ok) {
+    const expired = read.why === "refused" || read.why === "identity"
+    return usageFailure(
+      expired ? `AgentRouter：${why(read.why)}，请重新登录` : `AgentRouter：余额暂时读不到（${why(read.why)}），稍后会再读`,
+      expired ? "expired" : "",
+    )
   }
+  return accountReport(read.data, quotaPerUnit) ?? usageFailure("AgentRouter：站点没有返回可用的余额字段")
+}
+
+async function checkinOf(getAuth) {
+  const account = accountOf(await getAuth())
+  if (!account) {
+    return {
+      outcome: "ineligible",
+      message: "AgentRouter：API Key 不能签到。每日额度在站点账号登录时发放：请重新登录，并选择「邮箱 / 用户名 + 密码」",
+    }
+  }
+  const login = await siteLogin(account)
+  const result = checkinResult(login)
+  // The balance is told beside the outcome: reports disagree on whether
+  // checked_in says the credit was just granted, and this is what is held.
+  if (!login.ok) return result
+  session = login.session
+  const read = await readAccount(account)
+  const balance = read.ok ? accountReport(read.data, quotaPerUnit)?.balance : ""
+  return balance ? { ...result, message: `${result.message}，余额 ${balance}` } : result
 }
 
 const _internal = {
@@ -312,6 +754,8 @@ const _internal = {
   ORIGIN,
   CLIENTS,
   API,
+  ACCOUNT_PROMPTS,
+  applies,
   chooseApi,
   clientFor,
   modelEntry,
@@ -321,8 +765,21 @@ const _internal = {
   authFailure,
   parseCatalog,
   billingReport,
-  checkinResult,
   explainResponse,
+  accountOf,
+  cookieOf,
+  siteRequest,
+  siteLogin,
+  accountReport,
+  tokenKey,
+  magpieToken,
+  authorizeAccount,
+  checkinResult,
+  // Drops what the module keeps between calls, for the tests.
+  reset() {
+    session = null
+    quotaPerUnit = 0
+  },
 }
 
 export { _internal }
@@ -344,7 +801,27 @@ export const AgentRouterPlugin = async () => ({
 
   auth: {
     provider: PROVIDER,
-    methods: [{ type: "api", label: "API Key", placeholder: "sk-…" }],
+    // An API key alone calls models and reads its own spend. The site
+    // account is what checks in and knows the balance, so it is its own way
+    // in: magpie then asks these questions instead of a key.
+    methods: [
+      { type: "api", label: "API Key", placeholder: "sk-…" },
+      {
+        type: "api",
+        label: "邮箱 / 用户名 + 密码（可签到）",
+        prompts: ACCOUNT_PROMPTS,
+        authorize: authorizeAccount,
+      },
+    ],
+    // magpie's own hook, which OpenCode ignores: two sign-ins are one
+    // account when the site gives them the same user, whatever key each
+    // holds. Signed in to again with another key, the row is replaced, not
+    // doubled.
+    same(a, b) {
+      const mine = field(a, "userId").trim()
+      const theirs = field(b, "userId").trim()
+      return mine && theirs ? mine === theirs : undefined
+    },
     async loader(getAuth) {
       const auth = await getAuth()
       if (auth?.type !== "api" || typeof auth.key !== "string" || auth.key.length === 0) return {}
