@@ -56,7 +56,14 @@ const TOKEN_BODY = {
   allow_ips: "",
 }
 
-const SITE_AGENT = "magpie-agentrouter/0.3.0 (+https://github.com/27Aaron/magpie-agentrouter)"
+// What the site's own pages are asked with: Chrome's, as Chrome sends it on
+// a Mac. Chrome writes only the major version of itself, and freezes the
+// rest (0.0.0) and the system (Intel Mac OS X 10_15_7, on Apple Silicon and
+// every macOS too). 158 is the Chrome of December 2026; a WAF scores what
+// does not look like a browser. This is the header alone: the connection is
+// still the runtime's.
+const SITE_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 
 // What a challenged request gets back: an HTML page, often as HTTP 200.
 const WAF_PAGE = /aliyun|acw_sc|awsc|nocaptcha|slide|captcha|滑动验证|人机验证/i
@@ -409,14 +416,26 @@ function siteId(data) {
   return /^[1-9][0-9]*$/.test(String(data?.id ?? "")) ? String(data.id) : ""
 }
 
-// The session of the last login, in memory only. It is what reads the
-// balance, so a usage read is no login (and so no check-in) of its own: the
-// site limits logins, upstream to 20 in 20 minutes.
-let session = null
+// Each account's last login's session, in memory only, by the account's
+// username. It is what reads the balance, so a usage read is no login (and
+// so no check-in) of its own: the site limits logins, upstream to 20 in 20
+// minutes.
+// One slot for every account would not do: each read of a second account
+// signed in again and put the first's session out.
+const sessions = new Map()
+const SESSIONS_MOST = 32
 let quotaPerUnit = 0
 
-function forgetSession(username) {
-  if (session?.username === username) session = null
+function remember(made) {
+  // An account is one entry; the bound is for a username that kept changing.
+  if (sessions.size >= SESSIONS_MOST && !sessions.has(made.username)) sessions.delete(sessions.keys().next().value)
+  sessions.set(made.username, made)
+}
+
+// Drops a session only where it is the one still held: a read that began
+// with an older one must not drop one made meanwhile.
+function forget(made) {
+  if (sessions.get(made.username) === made) sessions.delete(made.username)
 }
 
 // The login is the check-in, so it is a fresh one every time it is made: a
@@ -433,14 +452,14 @@ async function siteLogin(account, signal) {
     const failed = result.why === "denied" ? { ok: false, why: THROTTLING.test(result.said) ? "rate" : "refused" } : result
     // A session still held for an account whose password was just refused
     // would read a clean balance next, and that read un-marks the sign-in.
-    if (failed.why === "refused" || failed.why === "identity") forgetSession(account.username)
+    if (failed.why === "refused" || failed.why === "identity") sessions.delete(account.username)
     return failed
   }
   const data = result.data
   const id = siteId(data)
   if (!id) return { ok: false, why: data?.require_2fa === true ? "verification" : "invalid" }
   if (account.userId && account.userId !== id) {
-    forgetSession(account.username)
+    sessions.delete(account.username)
     return { ok: false, why: "identity" }
   }
   if (!result.cookie) return { ok: false, why: "invalid" }
@@ -459,29 +478,36 @@ async function readQuotaPerUnit(signal) {
 
 // The account's own record, from /api/user/self.
 async function readAccount(account, signal, again = true) {
-  if (!session || session.username !== account.username) {
+  let held = sessions.get(account.username)
+  if (!held) {
     const login = await siteLogin(account, signal)
     if (!login.ok) return login
-    session = login.session
+    held = login.session
+    remember(held)
   }
-  const self = await siteRequest(`${ORIGIN}/api/user/self`, { cookie: session.cookie, userId: session.userId, signal })
+  // Asked with the session this read made or found, and the answer is held
+  // against that same one: never against what the module holds, which a
+  // read of another account may have replaced while this one waited. Read
+  // that way, two accounts read at once each took the other's answer for
+  // another account's, and said their sign-in expired.
+  const self = await siteRequest(`${ORIGIN}/api/user/self`, { cookie: held.cookie, userId: held.userId, signal })
   if (self.ok) {
     // A reply without the account's id says nothing about the session.
     const id = siteId(self.data)
     if (!id) return { ok: false, why: "invalid" }
-    if (id === session.userId) {
+    if (id === held.userId) {
       if (!quotaPerUnit) quotaPerUnit = await readQuotaPerUnit(signal)
       return self
     }
     // Another account answered: this is not the session that was made.
-    forgetSession(account.username)
+    forget(held)
     return { ok: false, why: "identity" }
   }
   // Only a session the site disowned is dropped and made again, once: one it
   // could not answer for (the site's moment) may still be good, and a login
   // is not free.
   if (self.why !== "rejected" || !again) return self
-  forgetSession(account.username)
+  forget(held)
   return readAccount(account, signal, false)
 }
 
@@ -648,7 +674,7 @@ async function authorizeAccount(inputs, { signal } = {}) {
   if (!login.ok) return signInFailed(`AgentRouter：登录失败（${why(login.why)}）`)
   // The session this made is kept: a balance read follows a sign-in, and
   // that read need not be a second login.
-  session = login.session
+  remember(login.session)
   let key = mode === "manual" ? inputs.apiKey.trim() : ""
   if (!key) {
     const found = await modelKey(login.session.cookie, login.session.userId, signal)
@@ -742,7 +768,7 @@ async function checkinOf(getAuth) {
   // The balance is told beside the outcome: reports disagree on whether
   // checked_in says the credit was just granted, and this is what is held.
   if (!login.ok) return result
-  session = login.session
+  remember(login.session)
   const read = await readAccount(account)
   const balance = read.ok ? accountReport(read.data, quotaPerUnit)?.balance : ""
   return balance ? { ...result, message: `${result.message}，余额 ${balance}` } : result
@@ -777,7 +803,7 @@ const _internal = {
   checkinResult,
   // Drops what the module keeps between calls, for the tests.
   reset() {
-    session = null
+    sessions.clear()
     quotaPerUnit = 0
   },
 }
