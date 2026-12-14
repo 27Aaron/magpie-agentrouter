@@ -431,6 +431,64 @@ test("the balance is the account's, read with the session of one login", async (
   assert.equal(calls.some((call) => call.path === "/v1/dashboard/billing/usage"), false)
 })
 
+// Two accounts, as one person has who signed in twice. With hold, their
+// balance reads overlap: A's reply is held until B's login has finished,
+// which is how two accounts read at once are interleaved.
+function twoAccounts(t, hold = false) {
+  const cai = { type: "api", key: "sk-a", metadata: { username: "cai", password: PASSWORD, userId: "844261" } }
+  const Aaron = { type: "api", key: "sk-b", metadata: { username: "Aaron", password: PASSWORD, userId: "844227" } }
+  let asked, release
+  const aAsked = new Promise((resolve) => (asked = resolve))
+  const released = new Promise((resolve) => (release = resolve))
+  const { calls } = site(t, {
+    [LOGIN]: (call) => {
+      const { username } = JSON.parse(call.body)
+      if (username === "cai") return loginSays({ id: 844261 }, { cookie: "s=cai" })()
+      if (hold) aAsked.then(() => setTimeout(release, 5))
+      return loginSays({ id: 844227 }, { cookie: "s=Aaron" })()
+    },
+    [SELF]: async (call) => {
+      const mine = call.headers.get("cookie") === "s=cai"
+      if (mine && hold) {
+        asked()
+        await released
+      }
+      return say({ success: true, data: mine ? { id: 844261, quota: 500000, used_quota: 0 } : { id: 844227, quota: 0, used_quota: 0 } })()
+    },
+    [STATUS]: say({ success: true, data: { quota_per_unit: 500000 } }),
+  })
+  return { calls, cai, Aaron }
+}
+
+test("two accounts read at once each keep their own session, and neither is said expired", async (t) => {
+  const { calls, cai, Aaron } = twoAccounts(t, true)
+  const { usage } = await plugin()
+  const round = async () => Promise.all([usage(async () => cai), usage(async () => Aaron)])
+  const [first, second] = await round()
+  // Both signed in with their own password, and both hold a working key: a
+  // read that answers for the account it asked for is no sign-in to do again.
+  assert.equal(first.signIn, undefined)
+  assert.equal(second.signIn, undefined)
+  assert.equal(first.balance, "$1.00")
+  assert.equal(second.balance, "$0.00")
+  assert.equal(count(calls, LOGIN), 2, "one login for each account")
+  assert.equal(count(calls, SELF), 2)
+
+  // The next reads are no logins at all: each account still holds its own.
+  await round()
+  assert.equal(count(calls, LOGIN), 2)
+})
+
+test("two accounts read one after the other each keep their own session", async (t) => {
+  const { calls, cai, Aaron } = twoAccounts(t)
+  const { usage } = await plugin()
+  for (let turn = 0; turn < 3; turn++) {
+    assert.equal((await usage(async () => cai)).balance, "$1.00")
+    assert.equal((await usage(async () => Aaron)).balance, "$0.00")
+  }
+  assert.equal(count(calls, LOGIN), 2, "one login for each account, however often they are read")
+})
+
 test("the site's own quota unit is used, and New API's default when it can't be read", async (t) => {
   const { calls } = site(t, {
     [LOGIN]: loginSays(LOGIN_OK),
