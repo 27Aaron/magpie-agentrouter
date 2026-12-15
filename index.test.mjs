@@ -411,15 +411,17 @@ test("the balance is the account's, read with the session of one login", async (
   })
   const { usage } = await plugin()
   const first = await usage(async () => ACCOUNT)
-  // Not the zeros of the login reply: $25 of $37.50 ever granted.
+  // Not the zeros of the login reply: $25 of $37.50 ever granted, $12.50
+  // spent. The host reads a window's amount as what is used of its limit,
+  // so amount is the $12.50 spent, never the $25 left.
   assert.equal(first.balance, "$25.00")
   assert.equal(first.plan, "站点账号")
   assert.equal(first.user, "me")
-  assert.equal(first.windows[0].amount, 25)
+  assert.equal(first.windows[0].name, "Usage")
+  assert.equal(first.windows[0].amount, 12.5)
   assert.equal(first.windows[0].limit, 37.5)
   assert.equal(first.windows[0].used, 33.3)
-  assert.equal(first.windows[0].remaining, 66.7)
-  assert.match(first.windows[0].display, /剩余 \$25\.0000 \/ 累计获得 \$37\.5000/)
+  assert.match(first.windows[0].display, /已用 \$12\.5000 \/ 累计获得 \$37\.5000/)
   assert.equal(count(calls, LOGIN), 1)
   assert.equal(count(calls, SELF), 1)
   assert.equal(calls.find((call) => call.path === SELF).headers.get("new-api-user"), "42")
