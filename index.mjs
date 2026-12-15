@@ -266,13 +266,12 @@ function billingReport(usageBody, subscriptionBody) {
     balance: `$${left.toFixed(2)}`,
     windows: [
       {
-        name: "Balance",
+        name: "Usage",
         used: Math.round(usedPct * 10) / 10,
-        remaining: Math.round((100 - usedPct) * 10) / 10,
         amount: round4(spent),
         limit: round4(limit),
         unit: "usd",
-        display: `剩余 $${left.toFixed(4)} / 总额 $${limit.toFixed(4)}`,
+        display: `已用 $${spent.toFixed(4)} / 总额 $${limit.toFixed(4)}`,
       },
     ],
   }
@@ -531,13 +530,15 @@ function accountReport(data, rate) {
     balance: `$${left.toFixed(2)}`,
     windows: [
       {
-        name: "Balance",
+        // The host's window counts amount as what was used of limit, and
+        // adds accounts up from it: the left balance belongs to balance,
+        // not here, or a full account's total reads as 99.9% used.
+        name: "Usage",
         used: Math.round(usedPct * 10) / 10,
-        remaining: Math.round((100 - usedPct) * 10) / 10,
-        amount: round4(left),
+        amount: round4(spent),
         limit: round4(total),
         unit: "usd",
-        display: `剩余 $${left.toFixed(4)} / 累计获得 $${total.toFixed(4)}`,
+        display: `已用 $${spent.toFixed(4)} / 累计获得 $${total.toFixed(4)}`,
       },
     ],
   }

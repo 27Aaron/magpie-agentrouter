@@ -1,6 +1,6 @@
 {
   "name": "magpie-agentrouter",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "AgentRouter provider plugin for magpie. API key, or the site account (email/username + password) for daily check-in and balance. Responses as Codex, Anthropic messages as Claude Code.",
   "type": "module",
   "main": "./index.mjs",
